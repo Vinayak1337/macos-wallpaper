@@ -1,10 +1,9 @@
 import AppKit
 import SQLite
 
-// https://github.com/stephencelis/SQLite.swift/issues/1277
-typealias Expression = SQLite.Expression
-
 public enum Wallpaper {
+	private static let currentImagePreferenceKey = 16
+
 	public enum Screen {
 		case all
 		case main
@@ -48,7 +47,25 @@ public enum Wallpaper {
 
 	Note: This workaround is only needed on macOS versions prior to macOS 26. On macOS 26+, the database schema may have changed or may not exist, and NSWorkspace.shared.desktopImageURL appears to return proper file paths.
 	*/
-	private static func getFromDirectory(_ url: URL) throws -> URL {
+	static func resolveDirectoryWallpaper(
+		_ url: URL,
+		displayUUID: String?,
+		databaseURL: URL
+	) throws -> URL {
+		let db = try Connection(databaseURL.path)
+
+		if
+			let displayUUID,
+			let image = try? currentImage(in: db, displayUUID: displayUUID)
+		{
+			return resolveWallpaperImage(image, in: url)
+		}
+
+		let image = try latestCurrentImage(in: db)
+		return resolveWallpaperImage(image, in: url)
+	}
+
+	private static func getFromDirectory(_ url: URL, for screen: NSScreen) throws -> URL {
 		// On macOS 26+, skip the database workaround as it may not be available
 		// and the underlying bug appears to be fixed
 		if #available(macOS 26, *) {
@@ -58,30 +75,86 @@ public enum Wallpaper {
 		let appSupportDirectory = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
 		let dbURL = appSupportDirectory.appendingPathComponent("Dock/desktoppicture.db", isDirectory: false)
 
-		let table = Table("data")
-		let column = Expression<String>("value")
-		let rowID = Expression<Int64>("rowid")
+		return try resolveDirectoryWallpaper(
+			url,
+			displayUUID: screen.displayUUID,
+			databaseURL: dbURL
+		)
+	}
 
-		let db = try Connection(dbURL.path)
-		let maxID = try db.scalar(table.select(rowID.max))!
-		let query = table.select(column).filter(rowID == maxID)
-		let image = try db.pluck(query)!.get(column)
+	private static func currentImage(in db: Connection, displayUUID: String) throws -> String? {
+		try db.prepare(
+			"""
+			SELECT data.value
+			FROM preferences
+			INNER JOIN data ON preferences.data_id = data.rowid
+			INNER JOIN pictures ON preferences.picture_id = pictures.rowid
+			INNER JOIN displays ON pictures.display_id = displays.rowid
+			WHERE preferences.key = ?
+				AND LOWER(displays.display_uuid) = LOWER(?)
+			ORDER BY preferences.rowid DESC
+			LIMIT 1
+			""",
+			currentImagePreferenceKey,
+			displayUUID
+		)
+		.compactMap { $0[0] as? String }
+		.first
+	}
 
-		return url.appendingPathComponent(image, isDirectory: false)
+	private static func latestCurrentImage(in db: Connection) throws -> String {
+		let image = try db.prepare(
+			"""
+			SELECT data.value
+			FROM preferences
+			INNER JOIN data ON preferences.data_id = data.rowid
+			WHERE preferences.key = ?
+			ORDER BY preferences.rowid DESC
+			LIMIT 1
+			""",
+			currentImagePreferenceKey
+		)
+		.compactMap { $0[0] as? String }
+		.first
+
+		guard let image else {
+			throw NSError(
+				domain: "WallpaperError",
+				code: 2,
+				userInfo: [NSLocalizedDescriptionKey: "Could not find the current wallpaper image in desktoppicture.db."]
+			)
+		}
+
+		return image
+	}
+
+	private static func resolveWallpaperImage(_ image: String, in directory: URL) -> URL {
+		if image.hasPrefix("/") {
+			return URL(fileURLWithPath: image, isDirectory: false)
+		}
+
+		if image.hasPrefix("~/") {
+			return URL(fileURLWithPath: (image as NSString).expandingTildeInPath, isDirectory: false)
+		}
+
+		return directory.appendingPathComponent(image, isDirectory: false)
 	}
 
 	/**
 	Get the current wallpapers.
 	*/
 	public static func get(screen: Screen = .all) throws -> [URL] {
-		let wallpaperURLs = screen.nsScreens.compactMap { NSWorkspace.shared.desktopImageURL(for: $0) }
-		return wallpaperURLs.map { url in
+		screen.nsScreens.compactMap { nsScreen -> URL? in
+			guard let url = NSWorkspace.shared.desktopImageURL(for: nsScreen) else {
+				return nil
+			}
+
 			if url.isDirectory {
 				// Try to get specific image from directory, fall back to directory if it fails (e.g., in sandbox)
-				return (try? getFromDirectory(url)) ?? url
-			} else {
-				return url
+				return (try? getFromDirectory(url, for: nsScreen)) ?? url
 			}
+
+			return url
 		}
 	}
 
